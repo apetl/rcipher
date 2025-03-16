@@ -15,3 +15,8 @@ Cargo.lock
 
 #intellij
 .idea/
+
+*.bak
+*.rcp
+*.sh
+*.txt
