@@ -1,1 +1,4 @@
-test file for encryption and decryption
+This is a secret message for the rcipher test.
+The quick brown fox jumps over the lazy dog.
+Sensitive data: API_KEY=abc123xyz
+Confidential meeting notes: Q3 2026 strategy session.
