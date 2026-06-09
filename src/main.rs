@@ -7,7 +7,7 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use rand::{rngs::OsRng, RngCore};
 use reed_solomon_erasure::{galois_8, ReedSolomon};
-use sha3::Sha3_256;
+use sha2::Sha256;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -124,7 +124,7 @@ fn derive_keys(
         }
     }
 
-    let hkdf = Hkdf::<Sha3_256>::new(None, &key);
+    let hkdf = Hkdf::<Sha256>::new(None, &key);
     let mut encryption_key = [0u8; KEY_SIZE];
     let mut auth_key = [0u8; KEY_SIZE];
     hkdf.expand(b"encryption", &mut encryption_key)
@@ -223,9 +223,41 @@ fn try_rs_repair(
     false
 }
 
+fn is_valid_metadata(meta: &[u8], file_size: usize) -> bool {
+    let original_len = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]) as usize;
+    let data_shards = meta[5] as usize;
+    let parity_shards = meta[6] as usize;
+    if original_len == 0
+        || original_len > 1_073_741_824
+        || data_shards == 0
+        || data_shards > 255
+        || parity_shards == 0
+        || parity_shards > 255
+        || data_shards + parity_shards > 64
+    {
+        return false;
+    }
+    let padded_len = if original_len < MIN_FILE_SIZE {
+        MIN_FILE_SIZE
+    } else {
+        original_len
+    };
+    let ciphertext_len = padded_len + 16;
+    let shard_size = (ciphertext_len + data_shards - 1) / data_shards;
+    let total_shards = data_shards + parity_shards;
+    let header = 5 + METADATA_ENCODED_SIZE + SALT_SIZE + NONCE_SIZE + TAG_SIZE + 4;
+    let expected_file_size = header + total_shards * shard_size;
+    // Allow a small tolerance for edge cases, but be strict about sanity
+    if expected_file_size > file_size + 1024 {
+        return false;
+    }
+    true
+}
+
 fn repair_metadata(
     encoded: &mut Vec<u8>,
     encryption_keys: &[[u8; KEY_SIZE]],
+    file_size: usize,
 ) -> Option<Vec<u8>> {
     let rs_meta =
         ReedSolomon::<galois_8::Field>::new(METADATA_RS_DATA, METADATA_RS_PARITY)
@@ -238,7 +270,7 @@ fn repair_metadata(
     if verify_ok {
         let check = [encoded[7], encoded[8], encoded[9], encoded[10]];
         for ek in encryption_keys {
-            if ek[0..4] == check {
+            if ek[0..4] == check && is_valid_metadata(encoded, file_size) {
                 return Some(encoded.clone());
             }
         }
@@ -262,10 +294,12 @@ fn repair_metadata(
             if rs_meta.reconstruct(&mut items).is_ok() {
                 let recovered: Vec<u8> = items.iter().map(|(a, _)| a[0]).collect();
                 let check = [recovered[7], recovered[8], recovered[9], recovered[10]];
-                for ek in encryption_keys {
-                    if ek[0..4] == check {
-                        encoded.copy_from_slice(&recovered);
-                        return Some(recovered);
+                if is_valid_metadata(&recovered, file_size) {
+                    for ek in encryption_keys {
+                        if ek[0..4] == check {
+                            encoded.copy_from_slice(&recovered);
+                            return Some(recovered);
+                        }
                     }
                 }
             }
@@ -455,7 +489,7 @@ fn decrypt(file: &str, passwd: &str, output: Option<&str>, options: &EncryptionO
 
     // Try to repair metadata
     let mut meta_copy = raw_meta.to_vec();
-    let repaired_meta = repair_metadata(&mut meta_copy, &ek_candidates);
+    let repaired_meta = repair_metadata(&mut meta_copy, &ek_candidates, data.len());
 
     let meta = match repaired_meta {
         Some(m) => m,
